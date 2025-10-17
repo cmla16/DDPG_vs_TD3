@@ -1,5 +1,6 @@
 # docs and experiment results can be found at https://docs.cleanrl.dev/rl-algorithms/ddpg/#ddpg_continuous_actionpy
 import os
+import csv
 import random
 import time
 from dataclasses import dataclass
@@ -68,6 +69,7 @@ def make_env(env_id, seed, idx, capture_video, run_name):
     def thunk():
         if capture_video and idx == 0:
             env = gym.make(env_id, render_mode="rgb_array")
+            #env = gym.make("LunarLanderContinuous-v2", render_mode="rgb_array")
             env = gym.wrappers.RecordVideo(env, f"videos/{run_name}")
         else:
             env = gym.make(env_id)
@@ -166,6 +168,19 @@ if __name__ == "__main__":
         handle_timeout_termination=False,
     )
     start_time = time.time()
+    
+    # paramètres pour checkpoints et MC
+    CHECKPOINT_INTERVAL = 50000  # sauvegarde tous les 50k steps
+    EVAL_EPISODES = 10  # nb d'épisodes pour estimer le return MC
+    CSV_FILE = f"runs/{run_name}/true_returns.csv"
+    
+    
+    
+    # créer le fichier CSV et écrire l'entête si nécessaire
+    if args.save_model and not os.path.exists(CSV_FILE):
+    	with open(CSV_FILE, mode="w", newline="") as f:
+    		writer_csv = csv.writer(f)
+    		writer_csv.writerow(["global_step", "episode", "return"])
 
     # TRY NOT TO MODIFY: start the game
     obs, _ = envs.reset(seed=args.seed)
@@ -183,9 +198,9 @@ if __name__ == "__main__":
         next_obs, rewards, terminations, truncations, infos = envs.step(actions)
 
         # TRY NOT TO MODIFY: record rewards for plotting purposes
-        if "final_info" in infos:
+        if "final_" in infos:
             for info in infos["final_info"]:
-                print(f"global_step={global_step}, episodic_return={info['episode']['r']}")
+                print(f"_step={global_step}, episodic_return={info['episode']['r']}")
                 writer.add_scalar("charts/episodic_return", info["episode"]["r"], global_step)
                 writer.add_scalar("charts/episodic_length", info["episode"]["l"], global_step)
                 break
@@ -234,6 +249,39 @@ if __name__ == "__main__":
                 writer.add_scalar("losses/actor_loss", actor_loss.item(), global_step)
                 print("SPS:", int(global_step / (time.time() - start_time)))
                 writer.add_scalar("charts/SPS", int(global_step / (time.time() - start_time)), global_step)
+                
+            # --- Checkpoint + Monte Carlo avec gamma ---
+            #print("AVANT CHECKPOINT !!!")
+            if global_step % CHECKPOINT_INTERVAL == 0 and global_step > 0:
+            	# save checkpoint
+            	checkpoint_path = f"runs/{run_name}/{args.exp_name}_step{global_step}.cleanrl_model"
+            	torch.save((actor.state_dict(), qf1.state_dict()), checkpoint_path)
+            	print(f"Checkpoint saved at step {global_step} -> {checkpoint_path}")
+            	
+            	# Monte Carlo evaluation avec discount gamma
+            	actor.eval()
+            	env_eval = gym.make(args.env_id)
+            	for ep in range(EVAL_EPISODES):
+            		obs_eval, _ = env_eval.reset(seed=args.seed + ep)
+            		done = False
+            		total_return = 0.0
+            		t = 0
+            		while not done:
+            			with torch.no_grad():
+            				#action = actor(torch.Tensor(obs_eval).to(device)).cpu().numpy()
+            				action = actor(torch.Tensor(obs_eval).unsqueeze(0).to(device)).cpu().numpy()[0]
+            				obs_eval, reward, terminated, truncated, info = env_eval.step(action)
+            			total_return += (args.gamma ** t) * reward  # actualisation avec gamma
+            			t += 1
+            			done = terminated or truncated
+            		# write to CSV
+            		with open(CSV_FILE, mode="a", newline="") as f:
+            			writer_csv = csv.writer(f)
+            			writer_csv.writerow([global_step, ep, total_return])
+            	actor.train()  
+
+    
+            
 
     if args.save_model:
         model_path = f"runs/{run_name}/{args.exp_name}.cleanrl_model"
